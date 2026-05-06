@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#f59e0b">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="طيار ✈️">
+  <title>لوحة تحكم طيار ✈️</title>
+
+  <!-- PWA Manifest -->
+  <link rel="manifest" href="manifest.json">
+
+  <!-- iOS icons -->
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="apple-touch-icon" sizes="192x192" href="icon-192.png">
+  <link rel="apple-touch-icon" sizes="512x512" href="icon-512.png">
+
+  <!-- Fonts + Styles -->
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;700;900&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- Flash -->
+<div class="flash" id="flash"></div>
+
+<!-- Header -->
+<div style="text-align:center;margin-bottom:18px;">
+  <div style="font-size:32px;">✈️</div>
+  <h1 style="font-size:22px;font-weight:900;background:linear-gradient(90deg,#f59e0b,#ef4444,#f59e0b);-webkit-background-clip:text;-webkit-text-fill-color:transparent;margin:4px 0 2px;">لوحة تحكم طيار</h1>
+  <p id="dateStr" style="color:rgba(255,255,255,0.35);font-size:11px;margin:0;"></p>
+  <div class="conn-box" id="connBox">
+    <div class="conn-dot" id="connDot"></div>
+    <span id="connTxt" style="font-size:11px;font-weight:700;"></span>
+    <button onclick="fetchFirebase()" style="background:none;border:none;color:rgba(255,255,255,0.4);cursor:pointer;font-size:12px;">🔄</button>
+  </div>
+
+  <!-- Install button (hidden until ready) -->
+  <button id="installBtn" onclick="installPWA()" style="display:none;margin-top:8px;padding:8px 18px;border-radius:12px;border:none;cursor:pointer;font-size:12px;font-weight:700;background:linear-gradient(135deg,#3b82f6,#8b5cf6);color:#fff;font-family:'Cairo',sans-serif;">
+    📲 نزّل التطبيق
+  </button>
+</div>
+
+<!-- Nav -->
+<div class="nav">
+  <button class="nav-btn active" onclick="goTab('dashboard',this)">📊 الرئيسية</button>
+  <button class="nav-btn" onclick="goTab('paste',this)">📋 يدوي</button>
+  <button class="nav-btn" onclick="goTab('orders',this)">📦 اليوم</button>
+  <button class="nav-btn" onclick="goTab('history',this)">📅 السجل</button>
+  <button class="nav-btn" onclick="goTab('rests',this)">🍽️ المطاعم</button>
+</div>
+
+<!-- ─── DASHBOARD ─── -->
+<div class="view active" id="tab-dashboard">
+  <div class="stat-grid" id="statsGrid"></div>
+  <div class="card" id="profitBox" style="display:none;">
+    <h3>📊 تفصيل ربحك اليوم</h3>
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;text-align:center;" id="profitBreak"></div>
+    <div style="margin-top:12px;padding:10px 14px;background:linear-gradient(135deg,rgba(245,158,11,0.15),rgba(239,68,68,0.15));border-radius:12px;border:1px solid rgba(245,158,11,0.3);display:flex;justify-content:space-between;align-items:center;">
+      <span style="font-weight:700;font-size:14px;">💎 إجمالي ربحك اليوم</span>
+      <span id="totalProfitBig" style="font-size:20px;font-weight:900;color:#f59e0b;"></span>
+    </div>
+  </div>
+  <div class="card">
+    <h3>📋 آخر الأوردرات</h3>
+    <div id="recentOrders"></div>
+  </div>
+</div>
+
+<!-- ─── PASTE ─── -->
+<div class="view" id="tab-paste" style="max-width:600px;margin:0 auto;">
+  <div class="card" style="background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.2);">
+    <p style="font-size:12px;color:rgba(245,158,11,0.8);margin:0;text-align:center;">⚡ الأوردرات بتيجي أوتوماتيك — ده للإضافة اليدوية بس</p>
+  </div>
+  <div class="card">
+    <h3 style="font-size:16px;color:#fff;">📋 الصق رسالة الواتساب</h3>
+    <p style="font-size:12px;color:rgba(255,255,255,0.4);margin:0 0 10px;">انسخ الرسالة كاملة من الواتساب وحطها هنا ✨</p>
+    <textarea class="inp" id="pasteArea" rows="9" placeholder="الصق رسالة الأوردر هنا..."></textarea>
+    <div id="parseErr" style="color:#ef4444;font-size:13px;margin-top:6px;display:none;"></div>
+    <button class="btn btn-blue" style="margin-top:10px;" onclick="handleParse()">🔍 قرأ الأوردر أوتوماتيك</button>
+  </div>
+  <div class="card" id="parsedCard" style="display:none;">
+    <h3 style="color:#10b981;font-size:15px;">✅ تم قراءة الأوردر</h3>
+    <div id="parsedInfo"></div>
+    <div style="margin-top:14px;">
+      <div style="font-size:13px;font-weight:700;margin-bottom:8px;">🤝 نسبتك من المطعم</div>
+      <div id="restBtns" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;"></div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <label style="font-size:13px;color:rgba(255,255,255,0.6);white-space:nowrap;">نسبة مخصصة:</label>
+        <input type="number" id="commInput" value="7" min="0" style="width:90px;" oninput="updateProfitPreview()">
+        <span style="font-size:13px;color:rgba(255,255,255,0.5);">جنيه</span>
+      </div>
+      <div style="margin-top:12px;padding:12px;background:rgba(245,158,11,0.12);border-radius:10px;border:1px solid rgba(245,158,11,0.3);">
+        <div style="font-size:12px;color:rgba(255,255,255,0.5);margin-bottom:6px;">حساب ربحك:</div>
+        <div id="profitPreview"></div>
+        <div style="border-top:1px solid rgba(245,158,11,0.3);margin-top:8px;padding-top:8px;display:flex;justify-content:space-between;font-weight:900;">
+          <span style="font-size:14px;">💎 ربحك الصافي</span>
+          <span id="profitTotal" style="font-size:18px;color:#f59e0b;"></span>
+        </div>
+      </div>
+    </div>
+    <button class="btn btn-orange" style="margin-top:14px;" onclick="saveManualOrder()">💾 حفظ الأوردر</button>
+  </div>
+</div>
+
+<!-- ─── ORDERS TODAY ─── -->
+<div class="view" id="tab-orders">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+    <h3 style="font-size:15px;color:#fff;margin:0;" id="todayTitle">📦 أوردرات اليوم</h3>
+    <div id="todayProfit" style="font-size:13px;color:#f59e0b;font-weight:900;"></div>
+  </div>
+  <div id="ordersList"></div>
+</div>
+
+<!-- ─── HISTORY ─── -->
+<div class="view" id="tab-history">
+  <div style="display:flex;gap:10px;margin-bottom:12px;align-items:center;flex-wrap:wrap;">
+    <label style="font-size:13px;color:rgba(255,255,255,0.5);">تاريخ:</label>
+    <input type="date" id="filterDate" onchange="renderHistory()">
+  </div>
+  <div class="card" id="historyStats" style="display:none;"></div>
+  <div id="historyList"></div>
+</div>
+
+<!-- ─── RESTAURANTS ─── -->
+<div class="view" id="tab-rests">
+  <div class="card">
+    <h3 style="font-size:15px;color:#fff;">🍽️ المطاعم ونسبهم</h3>
+    <div id="restsList"></div>
+    <div style="margin-top:14px;border-top:1px solid rgba(255,255,255,0.08);padding-top:14px;">
+      <div style="font-size:13px;color:rgba(255,255,255,0.5);margin-bottom:8px;">إضافة مطعم جديد:</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <input class="inp" id="newRestName" placeholder="اسم المطعم" style="flex:2;min-width:120px;">
+        <input type="number" id="newRestComm" value="7" min="0" style="width:70px;padding:10px 8px;border-radius:10px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.08);color:#fff;">
+        <span style="font-size:12px;color:rgba(255,255,255,0.4);align-self:center;">ج</span>
+        <button class="btn btn-purple" style="width:auto;padding:10px 16px;" onclick="addRest()">+ إضافة</button>
+      </div>
+    </div>
+  </div>
+  <div class="card">
+    <h3>💡 كيف بيتحسب ربحك</h3>
+    <div class="profit-row"><span style="color:#a78bfa;">🤝 نسبة المطعم</span><span style="color:rgba(255,255,255,0.7);">حسب اتفاقك مع كل مطعم</span></div>
+    <hr class="divider">
+    <div class="profit-row"><span style="color:#34d399;">🔧 رسوم الخدمة</span><span style="color:rgba(255,255,255,0.7);">8 جنيه ثابت من كل أوردر</span></div>
+    <hr class="divider">
+    <div class="profit-row"><span style="color:#fb923c;">🛵 من التوصيل</span><span style="color:rgba(255,255,255,0.7);">10 جنيه ثابت من كل أوردر</span></div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

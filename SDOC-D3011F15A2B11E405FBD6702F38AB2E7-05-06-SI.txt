@@ -1,0 +1,541 @@
+// ── Config ──
+const FIREBASE        = 'https://tayyar-8dc9c-default-rtdb.firebaseio.com';
+const SERVICE_PROFIT  = 8;
+const DELIVERY_PROFIT = 10;
+
+// ── State ──
+let orders      = JSON.parse(localStorage.getItem('tyr_orders') || '[]');
+let restaurants = JSON.parse(localStorage.getItem('tyr_rests')  || JSON.stringify([
+  {id:1, name:'سلايزينو',   commission:7},
+  {id:2, name:'كرام الشام', commission:5},
+  {id:3, name:'بازوكا',     commission:7},
+]));
+let knownKeys   = new Set(orders.filter(o=>o.firebaseKey).map(o=>o.firebaseKey));
+let parsedOrder = null;
+let expandedId  = null;
+let deferredInstallPrompt = null;   // PWA install prompt
+
+// ── Helpers ──
+const fmt        = n  => `${Number(n||0).toFixed(2)} ج.م`;
+const today      = () => new Date().toISOString().slice(0,10);
+const calcProfit = c  => c + SERVICE_PROFIT + DELIVERY_PROFIT;
+
+const SCLR  = {'جديد':'#f59e0b','جاري التحضير':'#3b82f6','في الطريق':'#8b5cf6','تم التسليم':'#10b981','ملغي':'#ef4444'};
+const STATUS = ['جديد','جاري التحضير','في الطريق','تم التسليم','ملغي'];
+
+function saveData() {
+  localStorage.setItem('tyr_orders', JSON.stringify(orders));
+  localStorage.setItem('tyr_rests',  JSON.stringify(restaurants));
+}
+
+// ════════════════════════════════════════════════════════════
+//  🔔  NOTIFICATIONS + SOUND
+// ════════════════════════════════════════════════════════════
+
+// ── Request notification permission on first user interaction ──
+async function requestNotifPermission() {
+  if (!('Notification' in window)) return;
+  if (Notification.permission === 'default') {
+    await Notification.requestPermission();
+  }
+}
+
+// ── Play alert sound using Web Audio API (no file needed) ──
+function playOrderSound() {
+  try {
+    const ctx   = new (window.AudioContext || window.webkitAudioContext)();
+    const notes = [
+      {freq:880, start:0,    dur:0.12},
+      {freq:1100,start:0.14, dur:0.12},
+      {freq:1320,start:0.28, dur:0.22},
+    ];
+    notes.forEach(({freq, start, dur}) => {
+      const osc  = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.type      = 'sine';
+      osc.frequency.setValueAtTime(freq, ctx.currentTime + start);
+      gain.gain.setValueAtTime(0.5, ctx.currentTime + start);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + start + dur);
+      osc.start(ctx.currentTime + start);
+      osc.stop(ctx.currentTime  + start + dur + 0.05);
+    });
+  } catch(_) {}
+}
+
+// ── Show system notification ──
+function showNotification(title, body) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  const n = new Notification(title, {
+    body,
+    icon:    'icon-192.png',
+    badge:   'icon-192.png',
+    vibrate: [200, 100, 200, 100, 300],
+    tag:     'new-order',
+    renotify: true,
+  });
+  n.onclick = () => { window.focus(); n.close(); };
+}
+
+// ── Combined alert (sound + notification + flash) ──
+function newOrderAlert(count) {
+  playOrderSound();
+  const msg = count > 1 ? `${count} أوردرات جديدة وصلت! 🔔` : 'أوردر جديد وصل! 🔔';
+  showNotification('طيار ✈️ — أوردر جديد', msg);
+  showFlash(msg, true);
+}
+
+// ════════════════════════════════════════════════════════════
+//  📲  PWA — Service Worker + Install
+// ════════════════════════════════════════════════════════════
+
+// ── Register Service Worker ──
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js')
+      .then(reg => console.log('SW registered:', reg.scope))
+      .catch(err => console.warn('SW failed:', err));
+  });
+}
+
+// ── Catch install prompt ──
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  document.getElementById('installBtn').style.display = 'inline-block';
+});
+
+// ── Hide install button after install ──
+window.addEventListener('appinstalled', () => {
+  document.getElementById('installBtn').style.display = 'none';
+  deferredInstallPrompt = null;
+  showFlash('✅ تم تثبيت التطبيق على جهازك!');
+});
+
+// ── Install button handler ──
+async function installPWA() {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  const { outcome } = await deferredInstallPrompt.userChoice;
+  if (outcome === 'accepted') {
+    document.getElementById('installBtn').style.display = 'none';
+  }
+  deferredInstallPrompt = null;
+}
+
+// ════════════════════════════════════════════════════════════
+//  Flash
+// ════════════════════════════════════════════════════════════
+function showFlash(msg, isAlert=false) {
+  const el = document.getElementById('flash');
+  el.textContent = msg;
+  el.style.display = 'block';
+  el.style.background = isAlert ? 'linear-gradient(135deg,#f59e0b,#ef4444)' : '#10b981';
+  el.className = 'flash slide-in';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.style.display='none', 4000);
+}
+
+// ════════════════════════════════════════════════════════════
+//  Firebase
+// ════════════════════════════════════════════════════════════
+async function fetchFirebase() {
+  try {
+    const res = await fetch(`${FIREBASE}/orders.json`);
+    if (!res.ok) { setConn(false); return; }
+    setConn(true);
+    const data = await res.json();
+    if (!data) return;
+
+    let newCount = 0;
+    Object.entries(data).forEach(([key, order]) => {
+      if (knownKeys.has(key)) return;
+      knownKeys.add(key);
+      const found = restaurants.find(r => (order.brand||'').includes(r.name) || r.name.includes(order.brand||''));
+      const comm  = found ? found.commission : 7;
+      orders.unshift({
+        id:                  order.timestamp || Date.now(),
+        firebaseKey:         key,
+        name:                order.name        || '',
+        phone:               order.phone       || '',
+        address:             order.address     || '',
+        restaurant:          order.brand       || '',
+        items:               order.items       || [],
+        orderTotal:          order.orderTotal  || 0,
+        delivery:            order.delivery    || 0,
+        service:             order.service     || SERVICE_PROFIT,
+        grandTotal:          order.grandTotal  || 0,
+        payment:             order.payment     || '',
+        orderNum:            order.orderNum    || '',
+        notes:               order.notes       || '',
+        commission:          comm,
+        myProfit:            calcProfit(comm),
+        deliveryDriverShare: (order.delivery||0) - DELIVERY_PROFIT,
+        status:              'جديد',
+        savedDate:           today(),
+        savedTime:           new Date(order.timestamp||Date.now()).toLocaleTimeString('ar-EG'),
+      });
+      newCount++;
+    });
+
+    if (newCount > 0) {
+      saveData();
+      renderAll();
+      newOrderAlert(newCount);   // 🔔 sound + notification + flash
+    }
+  } catch(e) { setConn(false); }
+}
+
+function setConn(ok) {
+  const dot = document.getElementById('connDot');
+  const txt = document.getElementById('connTxt');
+  const box = document.getElementById('connBox');
+  dot.style.background = ok ? '#10b981' : '#ef4444';
+  dot.className        = 'conn-dot' + (ok ? ' pulse' : '');
+  txt.textContent      = ok ? 'متصل — بيستقبل أوردرات أوتوماتيك ✅' : 'مش متصل ❌';
+  txt.style.color      = ok ? '#10b981' : '#ef4444';
+  box.style.background = ok ? 'rgba(16,185,129,0.15)' : 'rgba(239,68,68,0.15)';
+  box.style.border     = `1px solid ${ok ? '#10b981' : '#ef4444'}`;
+}
+
+// ════════════════════════════════════════════════════════════
+//  Tabs
+// ════════════════════════════════════════════════════════════
+function goTab(name, btn) {
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.getElementById('tab-'+name).classList.add('active');
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderAll();
+}
+
+function renderAll() {
+  renderDashboard();
+  renderOrders();
+  renderHistory();
+  renderRests();
+}
+
+// ════════════════════════════════════════════════════════════
+//  Dashboard
+// ════════════════════════════════════════════════════════════
+function renderDashboard() {
+  const todayList  = orders.filter(o => o.savedDate === today());
+  const profitList = todayList.filter(o => o.status !== 'ملغي');
+  const totalProfit  = profitList.reduce((s,o) => s+(o.myProfit   ||0), 0);
+  const commTotal    = profitList.reduce((s,o) => s+(o.commission ||0), 0);
+  const serviceTotal = profitList.length * SERVICE_PROFIT;
+  const delivTotal   = profitList.length * DELIVERY_PROFIT;
+  const revenue      = todayList.reduce((s,o)  => s+(o.grandTotal ||0), 0);
+  const delivered    = todayList.filter(o => o.status==='تم التسليم').length;
+
+  document.getElementById('statsGrid').innerHTML = [
+    ['📦','أوردرات اليوم',    todayList.length, '#3b82f6',''],
+    ['💰','إجمالي الإيرادات', fmt(revenue),     '#60a5fa','اللي دفعه العميل'],
+    ['📈','ربحك الإجمالي',    fmt(totalProfit), '#f59e0b','مجموع مصادر ربحك'],
+    ['🤝','نسبة المطاعم',     fmt(commTotal),   '#a78bfa','عمولتك من المطاعم'],
+    ['🔧','رسوم الخدمة',      fmt(serviceTotal),'#34d399',`${SERVICE_PROFIT} ج/أوردر`],
+    ['🛵','حصتك من التوصيل',  fmt(delivTotal),  '#fb923c',`${DELIVERY_PROFIT} ج/أوردر`],
+    ['✅','تم التسليم',       delivered,        '#10b981',''],
+  ].map(([icon,lbl,val,color,sub]) => `
+    <div class="stat">
+      <div class="stat-icon">${icon}</div>
+      <div class="stat-val" style="color:${color};">${val}</div>
+      <div class="stat-lbl">${lbl}</div>
+      ${sub ? `<div class="stat-sub">${sub}</div>` : ''}
+    </div>
+  `).join('');
+
+  if (profitList.length > 0) {
+    document.getElementById('profitBox').style.display = 'block';
+    document.getElementById('profitBreak').innerHTML = [
+      ['🤝 نسبة المطاعم', fmt(commTotal),   '#a78bfa'],
+      ['🔧 رسوم الخدمة',  fmt(serviceTotal),'#34d399'],
+      ['🛵 من التوصيل',   fmt(delivTotal),  '#fb923c'],
+    ].map(([l,v,c]) => `
+      <div style="background:rgba(255,255,255,0.04);border-radius:10px;padding:10px 6px;">
+        <div style="font-size:12px;color:rgba(255,255,255,0.5);margin-bottom:4px;">${l}</div>
+        <div style="font-size:15px;font-weight:900;color:${c};">${v}</div>
+      </div>
+    `).join('');
+    document.getElementById('totalProfitBig').textContent = fmt(totalProfit);
+  } else {
+    document.getElementById('profitBox').style.display = 'none';
+  }
+
+  const recent = document.getElementById('recentOrders');
+  if (todayList.length === 0) {
+    recent.innerHTML = `<p style="text-align:center;color:rgba(255,255,255,0.25);margin:20px 0;font-size:13px;">مفيش أوردرات النهارده لسه ⏳</p>`;
+  } else {
+    recent.innerHTML = todayList.slice(0,6).map(o => `
+      <div class="row">
+        <div>
+          <span style="font-weight:700;font-size:13px;">${o.name||'—'}</span>
+          ${o.firebaseKey ? `<span class="auto-badge">أوتو ✅</span>` : ''}
+          <span style="font-size:10px;color:rgba(255,255,255,0.3);margin-right:6px;">${o.restaurant}</span>
+          <div style="font-size:10px;color:rgba(255,255,255,0.25);">${o.savedTime}</div>
+        </div>
+        <div style="text-align:left;">
+          <div style="font-size:13px;color:#f59e0b;font-weight:900;">ربح: ${fmt(o.myProfit)}</div>
+          <span class="status-pill" style="background:${SCLR[o.status]}33;color:${SCLR[o.status]};">${o.status}</span>
+        </div>
+      </div>
+    `).join('');
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  Orders
+// ════════════════════════════════════════════════════════════
+function renderOrders() {
+  const todayList   = orders.filter(o => o.savedDate === today());
+  const profitList  = todayList.filter(o => o.status !== 'ملغي');
+  const totalProfit = profitList.reduce((s,o) => s+(o.myProfit||0), 0);
+
+  document.getElementById('todayTitle').textContent  = `📦 أوردرات اليوم (${todayList.length})`;
+  document.getElementById('todayProfit').textContent = profitList.length > 0 ? `إجمالي ربحك: ${fmt(totalProfit)}` : '';
+
+  const el = document.getElementById('ordersList');
+  if (todayList.length === 0) {
+    el.innerHTML = `<div class="card" style="text-align:center;color:rgba(255,255,255,0.3);padding:40px;">مفيش أوردرات النهارده — بيستنى 🔔</div>`;
+    return;
+  }
+  el.innerHTML = todayList.map(o => `
+    <div class="card order-card">
+      <div class="order-header" onclick="toggleExpand('${o.id}')">
+        <div>
+          <div style="font-weight:900;font-size:15px;">
+            ${o.name||'—'} <span id="arr-${o.id}">${expandedId===o.id?'▲':'▼'}</span>
+            ${o.firebaseKey ? `<span class="auto-badge">أوتو ✅</span>` : ''}
+          </div>
+          <div style="font-size:11px;color:rgba(255,255,255,0.4);">${o.orderNum} · ${o.restaurant} · ${o.savedTime}</div>
+          ${o.phone   ? `<div style="font-size:11px;color:rgba(255,255,255,0.35);">📱 ${o.phone}</div>` : ''}
+          ${o.address ? `<div style="font-size:11px;color:rgba(255,255,255,0.35);">🗺️ ${o.address}</div>` : ''}
+        </div>
+        <div style="text-align:left;">
+          <div style="font-size:14px;color:#60a5fa;">${fmt(o.grandTotal)}</div>
+          <div style="font-size:16px;font-weight:900;color:#f59e0b;">ربح: ${fmt(o.myProfit)}</div>
+        </div>
+      </div>
+      <div id="detail-${o.id}" style="display:${expandedId===o.id?'block':'none'};margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.06);">
+        ${(o.items||[]).map(it => `
+          <div style="display:flex;justify-content:space-between;font-size:12px;padding:2px 0;color:rgba(255,255,255,0.7);">
+            <span>${it.name||it.n} × ${it.qty||it.q}</span><span>${fmt(it.subtotal||it.t)}</span>
+          </div>
+        `).join('')}
+        <div style="margin-top:8px;padding:10px;background:rgba(245,158,11,0.08);border-radius:10px;border:1px solid rgba(245,158,11,0.2);">
+          <div class="profit-row" style="color:#a78bfa;"><span>🤝 نسبة المطعم</span><span style="font-weight:700;">${o.commission} ج</span></div>
+          <div class="profit-row" style="color:#34d399;"><span>🔧 رسوم الخدمة</span><span style="font-weight:700;">${SERVICE_PROFIT} ج</span></div>
+          <div class="profit-row" style="color:#fb923c;"><span>🛵 حصتك توصيل</span><span style="font-weight:700;">${DELIVERY_PROFIT} ج</span></div>
+          <div class="profit-row" style="color:rgba(255,255,255,0.35);"><span>🛵 للمندوب</span><span style="font-weight:700;">${fmt(o.deliveryDriverShare)}</span></div>
+        </div>
+        ${o.notes   ? `<div style="font-size:11px;color:rgba(255,255,255,0.4);margin-top:6px;">📝 ${o.notes}</div>` : ''}
+        ${o.mapLink ? `<a href="${o.mapLink}" target="_blank" style="font-size:12px;color:#60a5fa;display:block;margin-top:6px;">📍 الموقع ↗</a>` : ''}
+        <div style="font-size:11px;color:rgba(255,255,255,0.3);margin-top:4px;">💳 ${o.payment}</div>
+      </div>
+      <div class="status-btns">
+        ${STATUS.map(s => `
+          <button class="sbtn" onclick="updateStatus('${o.id}','${s}')"
+            style="background:${o.status===s?SCLR[s]:SCLR[s]+'22'};color:${o.status===s?'#fff':SCLR[s]};">${s}</button>
+        `).join('')}
+        <button class="sbtn" onclick="delOrder('${o.id}')" style="margin-right:auto;background:rgba(239,68,68,0.15);color:#ef4444;">🗑️</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+function toggleExpand(id) { expandedId = expandedId===id ? null : id; renderOrders(); }
+function updateStatus(id,s) { orders = orders.map(o => o.id==id ? {...o,status:s} : o); saveData(); renderAll(); }
+function delOrder(id) { if (!confirm('تحذف الأوردر ده؟')) return; orders = orders.filter(o=>o.id!=id); saveData(); renderAll(); }
+
+// ════════════════════════════════════════════════════════════
+//  History
+// ════════════════════════════════════════════════════════════
+function renderHistory() {
+  const d    = document.getElementById('filterDate').value || today();
+  const list = orders.filter(o => o.savedDate === d);
+  const profitList = list.filter(o => o.status !== 'ملغي');
+  const statsEl = document.getElementById('historyStats');
+
+  if (list.length > 0) {
+    statsEl.style.display             = 'grid';
+    statsEl.style.gridTemplateColumns = 'repeat(auto-fit,minmax(110px,1fr))';
+    statsEl.style.gap                 = '10px';
+    const tp  = profitList.reduce((s,o)=>s+(o.myProfit   ||0),0);
+    const rev = list.reduce((s,o)      =>s+(o.grandTotal  ||0),0);
+    statsEl.innerHTML = [
+      ['📦 أوردرات', list.length, '#3b82f6'],
+      ['💰 الإيرادات', fmt(rev),  '#60a5fa'],
+      ['💎 ربحك',     fmt(tp),   '#f59e0b'],
+    ].map(([l,v,c]) => `
+      <div style="text-align:center;padding:8px 4px;">
+        <div style="font-size:14px;font-weight:900;color:${c};">${v}</div>
+        <div style="font-size:10px;color:rgba(255,255,255,0.35);">${l}</div>
+      </div>
+    `).join('');
+  } else { statsEl.style.display='none'; }
+
+  const el = document.getElementById('historyList');
+  if (list.length === 0) {
+    el.innerHTML = `<div class="card" style="text-align:center;color:rgba(255,255,255,0.3);padding:40px;">مفيش أوردرات في التاريخ ده</div>`;
+    return;
+  }
+  el.innerHTML = list.map(o => `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+        <div>
+          <span style="font-weight:900;font-size:13px;">${o.name}</span>
+          ${o.firebaseKey ? `<span class="auto-badge">أوتو</span>` : ''}
+          <span style="font-size:10px;color:rgba(255,255,255,0.35);margin-right:6px;">${o.restaurant}</span>
+          <div style="font-size:10px;color:rgba(255,255,255,0.25);">${o.savedTime} · ${o.address}</div>
+        </div>
+        <div style="text-align:left;">
+          <div style="color:#f59e0b;font-weight:900;font-size:13px;">ربح: ${fmt(o.myProfit)}</div>
+          <span class="status-pill" style="background:${SCLR[o.status]}33;color:${SCLR[o.status]};">${o.status}</span>
+        </div>
+      </div>
+    </div>
+  `).join('');
+}
+
+// ════════════════════════════════════════════════════════════
+//  Restaurants
+// ════════════════════════════════════════════════════════════
+function renderRests() {
+  document.getElementById('restsList').innerHTML = restaurants.map(r => `
+    <div style="display:flex;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.06);">
+      <span style="flex:1;font-weight:700;font-size:13px;">${r.name}</span>
+      <div style="display:flex;gap:6px;align-items:center;">
+        ${[5,7].map(n=>`<button onclick="setRestComm(${r.id},${n})" style="padding:4px 10px;border-radius:20px;border:none;cursor:pointer;font-size:11px;font-weight:700;background:${r.commission===n?'#a78bfa':'rgba(255,255,255,0.1)'};color:#fff;font-family:'Cairo',sans-serif;">${n} ج</button>`).join('')}
+        <input type="number" value="${r.commission}" min="0" onchange="setRestComm(${r.id},this.value)"
+          style="width:60px;padding:4px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.08);color:#fff;font-size:12px;">
+        <span style="font-size:11px;color:rgba(255,255,255,0.4);">ج</span>
+      </div>
+      <button onclick="removeRest(${r.id})" style="background:none;border:none;color:#ef4444;cursor:pointer;font-size:16px;">×</button>
+    </div>
+  `).join('');
+}
+function setRestComm(id,val) { restaurants=restaurants.map(r=>r.id===id?{...r,commission:Number(val)}:r); saveData(); renderRests(); }
+function addRest() {
+  const name=document.getElementById('newRestName').value.trim();
+  const comm=Number(document.getElementById('newRestComm').value);
+  if (!name) return;
+  restaurants.push({id:Date.now(),name,commission:comm});
+  document.getElementById('newRestName').value='';
+  saveData(); renderRests();
+}
+function removeRest(id) { restaurants=restaurants.filter(r=>r.id!==id); saveData(); renderRests(); }
+
+// ════════════════════════════════════════════════════════════
+//  Parser
+// ════════════════════════════════════════════════════════════
+function parseOrder(text) {
+  const get    = (re,g=1) => { const m=text.match(re); return m?m[g].trim():''; };
+  const getNum = (re,g=1) => { const m=text.match(re); return m?parseFloat(m[g].replace(/[^\d.]/g,'')):0; };
+  const items=[];
+  const itemRe=/•\s*([^\n]+)\n\s*(\d+)\s*[×x]\s*([\d,.]+)\s*ج\.م\s*=\s*\*?([\d,.]+)/g;
+  let m;
+  while((m=itemRe.exec(text))!==null){
+    items.push({name:m[1].trim(),qty:parseInt(m[2]),unitPrice:parseFloat(m[3].replace(/,/g,'')),subtotal:parseFloat(m[4].replace(/,/g,''))});
+  }
+  const restMatch=text.match(/[🍕🍔🍗🥗🌮🍜🍣🫕🥙🧆]\s*\*?([^\n*✈]+)\*?/);
+  return {
+    orderNum:   get(/رقم الطلب[*:\s]*([A-Z0-9\-]+)/),
+    name:       get(/الاسم[*:\s]*([^\n*]+)/),
+    phone:      get(/الموبايل[*:\s]*([^\n"*:،]+)/),
+    address:    get(/العنوان[*:\s]*([^\n*]+)/),
+    mapLink:    get(/(https:\/\/maps\.google\.com[^\s\n]+)/),
+    payment:    get(/طريقة الدفع[*:\s]*([^\n]+)/),
+    restaurant: restMatch?restMatch[1].trim():'',
+    items,
+    orderTotal: getNum(/إجمالي الطلب[*:\s]*([\d,.]+)/),
+    delivery:   getNum(/رسوم التوصيل[*:\s]*([\d,.]+)/),
+    service:    getNum(/رسوم الخدمة[*:\s]*([\d,.]+)/),
+    grandTotal: getNum(/الإجمالي الكلي[*:\s]*([\d,.]+)/),
+  };
+}
+
+function handleParse() {
+  const txt=document.getElementById('pasteArea').value;
+  if (!txt.trim()) { showParseErr('الصق رسالة الواتساب الأول'); return; }
+  const p=parseOrder(txt);
+  if (!p.name && !p.orderNum && p.grandTotal===0) { showParseErr('مش قادر أقرأ الرسالة — تأكد من الصيغة'); return; }
+  document.getElementById('parseErr').style.display='none';
+  parsedOrder=p;
+  let comm=7;
+  if (p.restaurant) {
+    const found=restaurants.find(r=>p.restaurant.includes(r.name)||r.name.includes(p.restaurant));
+    if (found) comm=found.commission;
+  }
+  document.getElementById('commInput').value=comm;
+  document.getElementById('parsedInfo').innerHTML=[
+    ['🆔 رقم الأوردر',p.orderNum],['👤 الاسم',p.name],['📱 الموبايل',p.phone],
+    ['🗺️ العنوان',p.address],['💳 الدفع',p.payment],['🍽️ المطعم',p.restaurant],
+  ].filter(([,v])=>v).map(([l,v])=>`
+    <div style="display:flex;gap:10px;padding:5px 0;border-bottom:1px solid rgba(255,255,255,0.05);font-size:13px;">
+      <span style="color:rgba(255,255,255,0.4);min-width:110px;flex-shrink:0;">${l}</span>
+      <span style="font-weight:700;">${v}</span>
+    </div>
+  `).join('');
+  document.getElementById('restBtns').innerHTML=restaurants.map(r=>`
+    <button onclick="setComm(${r.commission})" style="padding:6px 12px;border-radius:20px;border:none;cursor:pointer;font-size:12px;font-weight:700;background:rgba(255,255,255,0.07);color:#fff;font-family:'Cairo',sans-serif;">
+      ${r.name} (${r.commission} ج)
+    </button>
+  `).join('');
+  updateProfitPreview();
+  document.getElementById('parsedCard').style.display='block';
+}
+
+function showParseErr(msg) {
+  const el=document.getElementById('parseErr');
+  el.textContent='⚠️ '+msg; el.style.display='block';
+}
+function setComm(val) { document.getElementById('commInput').value=val; updateProfitPreview(); }
+function updateProfitPreview() {
+  const comm=Number(document.getElementById('commInput').value)||0;
+  document.getElementById('profitPreview').innerHTML=[
+    ['🤝 نسبة من المطعم',`${comm} ج`,'#a78bfa'],
+    ['🔧 رسوم الخدمة',`${SERVICE_PROFIT} ج`,'#34d399'],
+    ['🛵 حصتك من التوصيل',`${DELIVERY_PROFIT} ج`,'#fb923c'],
+  ].map(([l,v,c])=>`<div class="profit-row" style="color:${c};"><span>${l}</span><span style="font-weight:700;">${v}</span></div>`).join('');
+  document.getElementById('profitTotal').textContent=fmt(calcProfit(comm));
+}
+
+function saveManualOrder() {
+  if (!parsedOrder) return;
+  const comm=Number(document.getElementById('commInput').value)||7;
+  orders.unshift({
+    id:Date.now(),...parsedOrder,commission:comm,myProfit:calcProfit(comm),
+    deliveryDriverShare:(parsedOrder.delivery||0)-DELIVERY_PROFIT,
+    status:'جديد',savedDate:today(),savedTime:new Date().toLocaleTimeString('ar-EG'),
+  });
+  saveData();
+  document.getElementById('pasteArea').value='';
+  document.getElementById('parsedCard').style.display='none';
+  parsedOrder=null;
+  showFlash('✅ تم حفظ الأوردر!');
+  goTab('orders',document.querySelectorAll('.nav-btn')[2]);
+}
+
+// ════════════════════════════════════════════════════════════
+//  Init
+// ════════════════════════════════════════════════════════════
+document.getElementById('dateStr').textContent=new Date().toLocaleDateString('ar-EG',{weekday:'long',year:'numeric',month:'long',day:'numeric'});
+document.getElementById('filterDate').value=today();
+setConn(false);
+renderAll();
+
+// Request notification permission on first click anywhere
+document.addEventListener('click', () => requestNotifPermission(), { once: true });
+
+fetchFirebase();
+setInterval(fetchFirebase, 15000);
+tById('pasteArea').value='';
+  document.getElementById('parsedCard').style.display='none';
+  parsedOrder=null;
+  showFlash('✅ تم حفظ الأوردر!');
+  goTab('orders',document.querySelectorAll('.nav-btn')[2]);
+}
+
+// ════════════════�
